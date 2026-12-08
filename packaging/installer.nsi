@@ -1,7 +1,7 @@
 !include "MUI2.nsh"
 
-Name "AURA-MOUSE 1.0.0"
-OutFile "../dist/AURA-MOUSE-1.0.0-Windows-x64-Setup.exe"
+Name "AURA-MOUSE 1.1.0"
+OutFile "../dist/AURA-MOUSE-1.1.0-Windows-x64-Setup.exe"
 InstallDir "$LOCALAPPDATA\AURA-MOUSE"
 InstallDirRegKey HKCU "Software\AURA-MOUSE" "InstallDir"
 RequestExecutionLevel user
@@ -34,7 +34,7 @@ Section "AURA-MOUSE" SecMain
   CreateShortcut "$DESKTOP\AURA-MOUSE.lnk" "$INSTDIR\AURA-MOUSE.exe"
 
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AURA-MOUSE" "DisplayName" "AURA-MOUSE · Wireless Battery & Pointer Studio"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AURA-MOUSE" "DisplayVersion" "1.0.0"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AURA-MOUSE" "DisplayVersion" "1.1.0"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AURA-MOUSE" "Publisher" "Aura Circle / LeanProIQ"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AURA-MOUSE" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AURA-MOUSE" "NoModify" 1

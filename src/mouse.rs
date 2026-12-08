@@ -53,6 +53,72 @@ impl PointerStyle {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ButtonAction {
+    Default,
+    Copy,
+    Paste,
+    Enter,
+    Back,
+    Forward,
+    VolumeUp,
+    VolumeDown,
+    AppMenu,
+    CloseTab,
+}
+
+impl Default for ButtonAction {
+    fn default() -> Self {
+        ButtonAction::Default
+    }
+}
+
+impl ButtonAction {
+    pub const ALL: [ButtonAction; 10] = [
+        ButtonAction::Default,
+        ButtonAction::Copy,
+        ButtonAction::Paste,
+        ButtonAction::Enter,
+        ButtonAction::Back,
+        ButtonAction::Forward,
+        ButtonAction::VolumeUp,
+        ButtonAction::VolumeDown,
+        ButtonAction::AppMenu,
+        ButtonAction::CloseTab,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ButtonAction::Default => "Default",
+            ButtonAction::Copy => "Copy (Ctrl+C)",
+            ButtonAction::Paste => "Paste (Ctrl+V)",
+            ButtonAction::Enter => "Enter",
+            ButtonAction::Back => "Browser Back",
+            ButtonAction::Forward => "Browser Forward",
+            ButtonAction::VolumeUp => "Volume Up",
+            ButtonAction::VolumeDown => "Volume Down",
+            ButtonAction::AppMenu => "App Menu (Super+D)",
+            ButtonAction::CloseTab => "Close Tab (Ctrl+W)",
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn sway_exec(self) -> Option<&'static str> {
+        match self {
+            ButtonAction::Default => None,
+            ButtonAction::Copy => Some("exec wtype -M ctrl c -m ctrl"),
+            ButtonAction::Paste => Some("exec wtype -M ctrl v -m ctrl"),
+            ButtonAction::Enter => Some("exec wtype -k Return"),
+            ButtonAction::Back => Some("exec wtype -M alt -k Left -m alt"),
+            ButtonAction::Forward => Some("exec wtype -M alt -k Right -m alt"),
+            ButtonAction::VolumeUp => Some("exec wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+"),
+            ButtonAction::VolumeDown => Some("exec wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"),
+            ButtonAction::AppMenu => Some("exec wtype -M logo d -m logo"),
+            ButtonAction::CloseTab => Some("exec wtype -M ctrl w -m ctrl"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MouseSettings {
@@ -62,10 +128,17 @@ pub struct MouseSettings {
     pub enhance_precision: bool,
     /// Wheel scroll lines per notch (1..=12, default 3)
     pub scroll_lines: i32,
+    /// Natural scroll wheel direction
+    pub natural_scroll: bool,
     /// Swap primary/secondary buttons (left-handed mode)
     pub swap_buttons: bool,
     /// Active pointer style
     pub pointer_style: PointerStyle,
+    /// Custom button remaps
+    pub side_back_action: ButtonAction,
+    pub side_forward_action: ButtonAction,
+    pub middle_click_action: ButtonAction,
+    pub right_click_action: ButtonAction,
 }
 
 impl Default for MouseSettings {
@@ -74,8 +147,13 @@ impl Default for MouseSettings {
             speed: 10,
             enhance_precision: false,
             scroll_lines: 3,
+            natural_scroll: false,
             swap_buttons: false,
             pointer_style: PointerStyle::Default,
+            side_back_action: ButtonAction::Default,
+            side_forward_action: ButtonAction::Default,
+            middle_click_action: ButtonAction::Default,
+            right_click_action: ButtonAction::Default,
         }
     }
 }
@@ -111,7 +189,7 @@ pub struct MouseSnapshot {
 
 pub enum MouseMsg {
     Snapshot(MouseSnapshot),
-    Applied(String, MouseSnapshot),
+    Applied(String),
 }
 
 pub struct MouseState {
@@ -142,7 +220,7 @@ impl MouseState {
             match msg {
                 MouseMsg::Snapshot(snap) => {
                     self.devices = snap.devices;
-                    self.settings = snap.settings;
+                    // A scan must not overwrite pending slider edits.
                     self.busy = false;
                     let with_batt = self.devices.iter().filter(|d| d.battery_pct.is_some()).count();
                     self.status_line = format!(
@@ -152,9 +230,7 @@ impl MouseState {
                     );
                     clear = true;
                 }
-                MouseMsg::Applied(msg, snap) => {
-                    self.devices = snap.devices;
-                    self.settings = snap.settings;
+                MouseMsg::Applied(msg) => {
                     self.status_line = msg;
                     self.busy = false;
                     clear = true;
@@ -190,17 +266,13 @@ impl MouseState {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         std::thread::spawn(move || {
-            save_settings(&cfg);
             let res = apply_settings(&cfg);
-            let snap = MouseSnapshot {
-                devices: detect_mice(),
-                settings: cfg,
-            };
+            if res.is_ok() { save_settings(&cfg); }
             let msg = match res {
                 Ok(m) => m,
                 Err(e) => format!("Apply error: {e}"),
             };
-            let _ = tx.send(MouseMsg::Applied(msg, snap));
+            let _ = tx.send(MouseMsg::Applied(msg));
         });
     }
 }
@@ -286,7 +358,7 @@ fn detect_mice() -> Vec<MouseDevice> {
     let mut out: Vec<MouseDevice> = Vec::new();
 
     // 1. Bluetooth connected devices via bluetoothctl (catches Xiaomi Mi Mouse3C & BLE mice!)
-    if let Ok(o) = Command::new("bluetoothctl").args(["devices", "Connected"]).output() {
+    if let Ok(o) = Command::new("timeout").args(["3s", "bluetoothctl", "devices", "Connected"]).output() {
         let txt = String::from_utf8_lossy(&o.stdout);
         for line in txt.lines() {
             // Format: "Device D2:02:66:6B:8C:1E Mi Mouse3C"
@@ -303,7 +375,7 @@ fn detect_mice() -> Vec<MouseDevice> {
                 || lower.contains("xiaomi")
                 || lower.contains("mi ");
 
-            if let Ok(info) = Command::new("bluetoothctl").args(["info", mac]).output() {
+            if let Ok(info) = Command::new("timeout").args(["3s", "bluetoothctl", "info", mac]).output() {
                 let itxt = String::from_utf8_lossy(&info.stdout);
                 let is_hid_mouse = looks_like_mouse || itxt.to_lowercase().contains("icon: input-mouse");
                 if !is_hid_mouse {
@@ -415,6 +487,7 @@ Write-Output "$spd|$acc|$scr|$swp|$csz|$inv"
                 scroll_lines,
                 swap_buttons,
                 pointer_style,
+                ..MouseSettings::default()
             };
         }
     }
@@ -477,6 +550,7 @@ fn apply_settings(cfg: &MouseSettings) -> Result<String, String> {
     let accel = ((cfg.speed.clamp(1, 20) - 10) as f32 / 10.0).clamp(-0.9, 1.0);
     let profile = if cfg.enhance_precision { "adaptive" } else { "flat" };
     let scroll = (cfg.scroll_lines.clamp(1, 12) as f32 / 3.0).clamp(0.3, 4.0);
+    let nat_scroll = if cfg.natural_scroll { "enabled" } else { "disabled" };
     let left_handed = if cfg.swap_buttons { "enabled" } else { "disabled" };
     let cursor_px = match cfg.pointer_style {
         PointerStyle::Default => 24,
@@ -485,13 +559,30 @@ fn apply_settings(cfg: &MouseSettings) -> Result<String, String> {
         PointerStyle::Inverted => 64,
     };
 
-    let cmds = [
+    let mut cmds = vec![
         format!("input type:pointer pointer_accel {accel:.2}"),
         format!("input type:pointer accel_profile {profile}"),
         format!("input type:pointer scroll_factor {scroll:.2}"),
+        format!("input type:pointer natural_scroll {nat_scroll}"),
         format!("input type:pointer left_handed {left_handed}"),
         format!("seat seat0 xcursor_theme default {cursor_px}"),
     ];
+
+    // Live Sway button bindings (button8 = Side Back, button9 = Side Forward, button2 = Middle/Wheel Press, button3 = Right)
+    for (btn, act) in [
+        ("button8", cfg.side_back_action),
+        ("button9", cfg.side_forward_action),
+        ("button2", cfg.middle_click_action),
+        ("button3", cfg.right_click_action),
+    ] {
+        // Clear any previous custom binding first (ignore errors if unbound)
+        let _ = Command::new("swaymsg")
+            .arg(format!("unbindsym --whole-window {btn}"))
+            .output();
+        if let Some(exec_cmd) = act.sway_exec() {
+            cmds.push(format!("bindsym --whole-window {btn} {exec_cmd}"));
+        }
+    }
     for c in &cmds {
         let out = Command::new("swaymsg")
             .arg(c)
@@ -513,6 +604,110 @@ pub fn show_mouse_ui(ui: &mut eframe::egui::Ui, state: &mut MouseState) {
     let p = crate::theme::palette();
 
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        // 2. Speed, Scroll & Customizations Card
+        crate::theme::card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            crate::theme::section_eyebrow(ui, "SPEED, PRECISION & CUSTOMIZATIONS");
+            ui.add_space(8.0);
+
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Pointer Speed (1–20):").size(12.0).strong().color(p.text));
+                ui.add(egui::Slider::new(&mut state.settings.speed, 1..=20));
+            });
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Wheel Scroll Speed:").size(12.0).strong().color(p.text));
+                ui.add(egui::Slider::new(&mut state.settings.scroll_lines, 1..=12));
+            });
+            ui.add_space(8.0);
+
+            ui.checkbox(
+                &mut state.settings.natural_scroll,
+                "Natural Scroll Wheel Direction (reverse scroll)",
+            );
+            ui.checkbox(
+                &mut state.settings.enhance_precision,
+                "Pointer Acceleration (Uncheck for Flat / Zero-Lag 1:1 tracking)",
+            );
+            ui.checkbox(
+                &mut state.settings.swap_buttons,
+                "Swap Primary / Secondary Buttons (left-handed mode)",
+            );
+        });
+
+        ui.add_space(12.0);
+
+        // 2b. Button Remapping Card (Side Back, Side Forward, Press Scroll Wheel, Right Button)
+        crate::theme::card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            crate::theme::section_eyebrow(ui, "BUTTON REMAPPING  ·  SIDE, SCROLL PRESS & RIGHT");
+            ui.add_space(8.0);
+
+            egui::Grid::new("aura-mouse-btn-grid")
+                .num_columns(2)
+                .spacing([14.0, 8.0])
+                .show(ui, |ui| {
+                    let rows: [(&str, &str, &mut ButtonAction); 4] = [
+                        ("Side Back (Btn 4)", "btn-side-back", &mut state.settings.side_back_action),
+                        ("Side Forward (Btn 5)", "btn-side-fwd", &mut state.settings.side_forward_action),
+                        ("Press Scroll Wheel (Middle)", "btn-mid-click", &mut state.settings.middle_click_action),
+                        ("Right Button", "btn-right-click", &mut state.settings.right_click_action),
+                    ];
+                    for (label, id_salt, val) in rows {
+                        ui.label(egui::RichText::new(label).size(12.0).strong().color(p.text));
+                        egui::ComboBox::from_id_salt(id_salt)
+                            .selected_text(val.label())
+                            .width(190.0)
+                            .show_ui(ui, |ui| {
+                                for opt in ButtonAction::ALL {
+                                    ui.selectable_value(val, opt, opt.label());
+                                }
+                            });
+                        ui.end_row();
+                    }
+                });
+        });
+
+        ui.add_space(12.0);
+
+        // 3. Pointer Types & Styles Card
+        crate::theme::card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            crate::theme::section_eyebrow(ui, "POINTER SIZE & STYLE");
+            ui.add_space(8.0);
+
+            ui.horizontal_wrapped(|ui| {
+                for style in PointerStyle::ALL {
+                    let active = state.settings.pointer_style == style;
+                    let btn = if active {
+                        crate::theme::btn_teal(style.label())
+                    } else {
+                        crate::theme::btn_secondary(style.label())
+                    };
+                    if ui.add(btn).on_hover_text(style.description()).clicked() {
+                        state.settings.pointer_style = style;
+                    }
+                }
+            });
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!state.busy, crate::theme::btn_primary("Apply Mouse Settings"))
+                    .clicked()
+                {
+                    state.spawn_apply();
+                }
+                if ui
+                    .add_enabled(!state.busy, crate::theme::btn_secondary("Reset Defaults"))
+                    .clicked()
+                {
+                    state.settings = MouseSettings::default();
+                    state.spawn_apply();
+                }
+            });
+        });
         // 1. Connected Mice & Live Battery Card
         crate::theme::card_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -526,7 +721,7 @@ pub fn show_mouse_ui(ui: &mut eframe::egui::Ui, state: &mut MouseState) {
                 });
             });
             ui.add_space(4.0);
-            ui.label(egui::RichText::new(&state.status_line).size(11.0).color(p.text_sec));
+
             ui.add_space(8.0);
 
             if state.devices.is_empty() {
@@ -572,72 +767,5 @@ pub fn show_mouse_ui(ui: &mut eframe::egui::Ui, state: &mut MouseState) {
 
         ui.add_space(12.0);
 
-        // 2. Speed, Scroll & Customizations Card
-        crate::theme::card_frame().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            crate::theme::section_eyebrow(ui, "SPEED, PRECISION & CUSTOMIZATIONS");
-            ui.add_space(8.0);
-
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Pointer Speed (1–20):").size(12.0).strong().color(p.text));
-                ui.add(egui::Slider::new(&mut state.settings.speed, 1..=20));
-            });
-            ui.add_space(6.0);
-
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Wheel Scroll Speed:").size(12.0).strong().color(p.text));
-                ui.add(egui::Slider::new(&mut state.settings.scroll_lines, 1..=12));
-            });
-            ui.add_space(8.0);
-
-            ui.checkbox(
-                &mut state.settings.enhance_precision,
-                "Pointer Acceleration (Uncheck for Flat / Zero-Lag 1:1 tracking)",
-            );
-            ui.checkbox(
-                &mut state.settings.swap_buttons,
-                "Swap Primary / Secondary Buttons (left-handed mode)",
-            );
-        });
-
-        ui.add_space(12.0);
-
-        // 3. Pointer Types & Styles Card
-        crate::theme::card_frame().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            crate::theme::section_eyebrow(ui, "POINTER SIZE & STYLE");
-            ui.add_space(8.0);
-
-            ui.horizontal_wrapped(|ui| {
-                for style in PointerStyle::ALL {
-                    let active = state.settings.pointer_style == style;
-                    let btn = if active {
-                        crate::theme::btn_teal(style.label())
-                    } else {
-                        crate::theme::btn_secondary(style.label())
-                    };
-                    if ui.add(btn).on_hover_text(style.description()).clicked() {
-                        state.settings.pointer_style = style;
-                    }
-                }
-            });
-
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!state.busy, crate::theme::btn_primary("Apply Mouse Settings"))
-                    .clicked()
-                {
-                    state.spawn_apply();
-                }
-                if ui
-                    .add_enabled(!state.busy, crate::theme::btn_secondary("Reset Defaults"))
-                    .clicked()
-                {
-                    state.settings = MouseSettings::default();
-                    state.spawn_apply();
-                }
-            });
-        });
     });
 }
